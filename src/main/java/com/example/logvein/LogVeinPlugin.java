@@ -7,6 +7,13 @@ import org.bukkit.Tag;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.type.Leaves;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Mannequin;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+import java.util.UUID;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -39,10 +46,41 @@ public class LogVeinPlugin extends JavaPlugin implements Listener {
     @Override
     public void onEnable() {
         getServer().getPluginManager().registerEvents(this, this);
-        // "afk" message every minute
-        getServer().getScheduler().runTaskTimer(this,
-                () -> getServer().broadcast(Component.text(AFK_MESSAGE)),
-                ONE_MINUTE_TICKS, ONE_MINUTE_TICKS);
+        // spawn the bot once the worlds are loaded, then keep checking it every minute
+        getServer().getScheduler().runTask(this, this::ensureBot);
+        getServer().getScheduler().runTaskTimer(this, () -> {
+            ensureBot();
+            getServer().broadcast(Component.text(AFK_MESSAGE));
+        }, ONE_MINUTE_TICKS, ONE_MINUTE_TICKS);
+    }
+
+    /** Makes sure exactly one invulnerable, invisible "afk" body exists at the main world spawn. */
+    private void ensureBot() {
+        World world = getServer().getWorlds().get(0);
+        Location loc = world.getSpawnLocation();
+        world.addPluginChunkTicket(loc.getBlockX() >> 4, loc.getBlockZ() >> 4, this);
+        world.getChunkAt(loc); // load it so an existing bot can be found
+
+        String id = getConfig().getString("afk-bot");
+        if (id != null) {
+            try {
+                Entity existing = getServer().getEntity(UUID.fromString(id));
+                if (existing != null && existing.isValid()) return;
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        Mannequin bot = world.spawn(loc, Mannequin.class, m -> {
+            m.customName(Component.text("afk"));
+            m.setCustomNameVisible(false);
+            m.setInvulnerable(true);
+            m.setPersistent(true);
+            m.setGravity(false);
+            m.setRemoveWhenFarAway(false);
+            m.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY,
+                    PotionEffect.INFINITE_DURATION, 0, false, false));
+        });
+        getConfig().set("afk-bot", bot.getUniqueId().toString());
+        saveConfig();
     }
 
     @EventHandler(ignoreCancelled = true)
