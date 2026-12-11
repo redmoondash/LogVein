@@ -1,87 +1,192 @@
 package com.example.logvein;
 
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.GameMode;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Tag;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.type.Leaves;
-import org.bukkit.Location;
-import org.bukkit.World;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Mannequin;
-import org.bukkit.potion.PotionEffect;
-import org.bukkit.potion.PotionEffectType;
-import java.util.UUID;
-import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
-import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
-public class LogVeinPlugin extends JavaPlugin implements Listener {
+public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
+    // ===== Vein mining =====
     private static final int MAX_BLOCKS = 64;
     private static final int MAX_LEAVES = 256;
     private static final int LEAF_RANGE = 4;
-    private static final long ONE_MINUTE_TICKS = 20L * 60L;
-    private static final String AFK_MESSAGE = "<afk> by habiba";
 
-    /** Ore families: stone and deepslate variants count as one vein. */
     private static final List<Tag<Material>> ORE_TAGS = List.of(
             Tag.COAL_ORES, Tag.IRON_ORES, Tag.COPPER_ORES, Tag.GOLD_ORES,
-            Tag.REDSTONE_ORES, Tag.EMERALD_ORES, Tag.LAPIS_ORES, Tag.DIAMOND_ORES);
+            Tag.REDSTONE_ORES, Tag.EMERALD_ORES, Tag.LAPIS_ORES, Tag.DIAMOND_ORES
+    );
+
+    // ===== AFK bot =====
+    private static final String CONFIG_UUID = "afk-bot";
+    private static final String CONFIG_ENABLED = "afk-bot-enabled";
+    private static final String BOT_NAME = "afk";
+    private static final String BOT_TAG = "logvein_afk";
+    private static final String AFK_MESSAGE = "<afk> by habiba";
+    private static final long ONE_MINUTE_TICKS = 1200L;
+
+    // =====================================================
+    // Enable / bot management
+    // =====================================================
 
     @Override
     public void onEnable() {
         getServer().getPluginManager().registerEvents(this, this);
-        // spawn the bot once the worlds are loaded, then keep checking it every minute
-        getServer().getScheduler().runTask(this, this::ensureBot);
-        getServer().getScheduler().runTaskTimer(this, () -> {
-            ensureBot();
-            getServer().broadcast(Component.text(AFK_MESSAGE));
-        }, ONE_MINUTE_TICKS, ONE_MINUTE_TICKS);
+
+        getCommand("afkbot").setExecutor(this);
+        getCommand("afkbot").setTabCompleter(this);
+
+        getServer().getScheduler().runTask(this, this::keepAlive);
+        getServer().getScheduler().runTaskTimer(this, this::keepAlive, ONE_MINUTE_TICKS, ONE_MINUTE_TICKS);
     }
 
-    /** Makes sure exactly one invulnerable, invisible "afk" body exists at the main world spawn. */
-    private void ensureBot() {
-        World world = getServer().getWorlds().get(0);
-        Location loc = world.getSpawnLocation();
-        world.addPluginChunkTicket(loc.getBlockX() >> 4, loc.getBlockZ() >> 4, this);
-        world.getChunkAt(loc); // load it so an existing bot can be found
+    private void keepAlive() {
+        ensureBot();
+        if (!getServer().getOnlinePlayers().isEmpty()) {
+            getServer().broadcast(Component.text(AFK_MESSAGE));
+        }
+    }
 
-        String id = getConfig().getString("afk-bot");
+    private void ensureBot() {
+        // إذا الأدمن حذفه بالأمر، ما نرجعه تلقائياً
+        if (!getConfig().getBoolean(CONFIG_ENABLED, true)) return;
+
+        World world = getServer().getWorlds().get(0);
+        Location spawn = world.getSpawnLocation();
+        world.addPluginChunkTicket(spawn.getBlockX() >> 4, spawn.getBlockZ() >> 4, this);
+        world.getChunkAt(spawn);
+
+        if (findBot() != null) return;
+        spawnBot(spawn);
+    }
+
+    private Entity findBot() {
+        // أولاً: نجرب بالـ UUID المحفوظ
+        String id = getConfig().getString(CONFIG_UUID);
         if (id != null) {
             try {
-                Entity existing = getServer().getEntity(UUID.fromString(id));
-                if (existing != null && existing.isValid()) return;
+                Entity e = getServer().getEntity(UUID.fromString(id));
+                if (e != null && e.isValid()) return e;
             } catch (IllegalArgumentException ignored) {
             }
         }
-        Mannequin bot = world.spawn(loc, Mannequin.class, m -> {
-            m.customName(Component.text("afk"));
+
+        // احتياط: نفتش بالـ spawn chunk عن البوت بالـ tag
+        World world = getServer().getWorlds().get(0);
+        Location spawn = world.getSpawnLocation();
+        for (Entity e : spawn.getChunk().getEntities()) {
+            if (e instanceof Mannequin && e.getScoreboardTags().contains(BOT_TAG) && e.isValid()) {
+                getConfig().set(CONFIG_UUID, e.getUniqueId().toString());
+                saveConfig();
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private void spawnBot(Location loc) {
+        Mannequin bot = loc.getWorld().spawn(loc, Mannequin.class, m -> {
+            m.customName(Component.text(BOT_NAME));
             m.setCustomNameVisible(false);
             m.setInvulnerable(true);
             m.setPersistent(true);
             m.setGravity(false);
             m.setRemoveWhenFarAway(false);
-            m.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY,
-                    PotionEffect.INFINITE_DURATION, 0, false, false));
+            m.addScoreboardTag(BOT_TAG);
+            m.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY, -1, 0, false, false));
         });
-        getConfig().set("afk-bot", bot.getUniqueId().toString());
+
+        getConfig().set(CONFIG_UUID, bot.getUniqueId().toString());
         saveConfig();
+
+        getServer().broadcast(Component.text(BOT_NAME + " joined the game", NamedTextColor.YELLOW));
     }
+
+    // =====================================================
+    // Commands: /afkbot spawn | remove | status
+    // =====================================================
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (args.length == 0) {
+            sender.sendMessage("الاستعمال: /afkbot <spawn|remove|status>");
+            return true;
+        }
+
+        switch (args[0].toLowerCase()) {
+            case "spawn" -> {
+                if (!sender.hasPermission("logvein.afkbot.spawn")) {
+                    sender.sendMessage("ما عندك صلاحية.");
+                    return true;
+                }
+                getConfig().set(CONFIG_ENABLED, true);
+                saveConfig();
+                ensureBot();
+                sender.sendMessage("البوت موجود الحين.");
+            }
+            case "remove" -> {
+                if (!sender.hasPermission("logvein.afkbot.remove")) {
+                    sender.sendMessage("هذا الأمر للأدمن بس.");
+                    return true;
+                }
+                getConfig().set(CONFIG_ENABLED, false);
+                Entity bot = findBot();
+                if (bot != null) bot.remove();
+                getConfig().set(CONFIG_UUID, null);
+                saveConfig();
+
+                getServer().broadcast(Component.text(BOT_NAME + " left the game", NamedTextColor.YELLOW));
+                sender.sendMessage("تم حذف البوت. ما راح يرجع إلا بـ /afkbot spawn.");
+            }
+            case "status" -> {
+                boolean enabled = getConfig().getBoolean(CONFIG_ENABLED, true);
+                boolean alive = findBot() != null;
+                sender.sendMessage("مفعّل: " + enabled + " | موجود: " + alive);
+            }
+            default -> sender.sendMessage("أمر غير معروف. الاستعمال: /afkbot <spawn|remove|status>");
+        }
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        if (args.length == 1) return List.of("spawn", "remove", "status");
+        return List.of();
+    }
+
+    // =====================================================
+    // Vein mining
+    // =====================================================
 
     @EventHandler(ignoreCancelled = true)
     public void onBreak(BlockBreakEvent event) {
@@ -90,74 +195,121 @@ public class LogVeinPlugin extends JavaPlugin implements Listener {
         ItemStack tool = player.getInventory().getItemInMainHand();
         String toolName = tool.getType().name();
 
-        boolean log = Tag.LOGS.isTagged(origin.getType());
-        boolean ore = isOre(origin.getType());
-        if (log && !toolName.endsWith("_AXE")) return;
-        if (ore && !toolName.endsWith("_PICKAXE")) return;
-        if (!log && !ore) return;
+        boolean isLog = Tag.LOGS.isTagged(origin.getType());
+        boolean isOre = isOre(origin.getType());
 
-        // Wrong tool tier (e.g. diamond with a stone pickaxe) -> no drops, so don't vein-break.
-        if (ore && !origin.isPreferredTool(tool)) return;
+        if (isLog && !toolName.endsWith("_AXE")) return;
+        if (isOre && !toolName.endsWith("_PICKAXE")) return;
+        if (!isLog && !isOre) return;
+        if (isOre && !origin.isPreferredTool(tool)) return;
 
         boolean creative = player.getGameMode() == GameMode.CREATIVE;
+
         Set<Block> vein = findVein(origin);
         vein.remove(origin);
 
-        for (Block block : vein) {
+        for (Block b : vein) {
             if (creative) {
-                block.setType(Material.AIR);
+                b.setType(Material.AIR);
                 continue;
             }
             if (!damageTool(player, tool)) break;
-            block.breakNaturally(tool);
+            b.breakNaturally(tool);
         }
 
-        // Leaves: break them with normal drops, but never damage the axe for them.
-        if (log) {
+        if (isLog) {
             for (Block leaf : findLeaves(vein, origin)) {
-                if (creative) {
-                    leaf.setType(Material.AIR);
-                } else {
-                    leaf.breakNaturally(tool);
-                }
+                if (creative) leaf.setType(Material.AIR);
+                else leaf.breakNaturally(tool);
             }
         }
     }
 
-    /** Natural (non player-placed) leaves connected to the broken logs, within LEAF_RANGE blocks. */
+    private Set<Block> findVein(Block origin) {
+        Set<Block> found = new LinkedHashSet<>();
+        Deque<Block> queue = new ArrayDeque<>();
+        Material type = origin.getType();
+
+        queue.add(origin);
+        found.add(origin);
+
+        while (!queue.isEmpty() && found.size() < MAX_BLOCKS) {
+            Block cur = queue.poll();
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        Block nb = cur.getRelative(dx, dy, dz);
+                        if (sameKind(type, nb.getType()) && found.add(nb)) {
+                            queue.add(nb);
+                        }
+                    }
+                }
+            }
+        }
+        return found;
+    }
+
     private Set<Block> findLeaves(Set<Block> logs, Block origin) {
         Set<Block> result = new LinkedHashSet<>();
         Deque<Block> queue = new ArrayDeque<>();
         Deque<Integer> depth = new ArrayDeque<>();
         Set<Block> seen = new LinkedHashSet<>();
+
         Set<Block> sources = new LinkedHashSet<>(logs);
         sources.add(origin);
-        for (Block log : sources) {
-            queue.add(log);
+        for (Block b : sources) {
+            queue.add(b);
             depth.add(0);
-            seen.add(log);
+            seen.add(b);
         }
+
+        BlockFace[] faces = {
+                BlockFace.UP, BlockFace.DOWN, BlockFace.NORTH,
+                BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST
+        };
+
         while (!queue.isEmpty() && result.size() < MAX_LEAVES) {
-            Block current = queue.poll();
+            Block cur = queue.poll();
             int d = depth.poll();
             if (d >= LEAF_RANGE) continue;
-            for (BlockFace face : new BlockFace[]{BlockFace.UP, BlockFace.DOWN, BlockFace.NORTH,
-                    BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST}) {
-                Block next = current.getRelative(face);
-                if (!seen.add(next)) continue;
-                if (!Tag.LEAVES.isTagged(next.getType())) continue;
-                if (next.getBlockData() instanceof Leaves data && data.isPersistent()) continue;
-                result.add(next);
-                queue.add(next);
+
+            for (BlockFace face : faces) {
+                Block nb = cur.getRelative(face);
+                if (!seen.add(nb)) continue;
+                if (!Tag.LEAVES.isTagged(nb.getType())) continue;
+
+                BlockData data = nb.getBlockData();
+                if (data instanceof Leaves leaves && leaves.isPersistent()) continue;
+
+                result.add(nb);
+                queue.add(nb);
                 depth.add(d + 1);
             }
         }
         return result;
     }
 
+    private boolean damageTool(Player player, ItemStack tool) {
+        if (!(tool.getItemMeta() instanceof Damageable meta)) return true;
+
+        int level = tool.getEnchantmentLevel(Enchantment.UNBREAKING);
+        if (level > 0 && Math.random() >= 1.0 / (level + 1)) return true;
+
+        int damage = meta.getDamage() + 1;
+        if (damage >= tool.getType().getMaxDurability()) return false;
+
+        meta.setDamage(damage);
+        tool.setItemMeta(meta);
+        player.getInventory().setItemInMainHand(tool);
+        return true;
+    }
+
     private boolean isOre(Material m) {
-        return oreFamily(m) != null || m == Material.NETHER_QUARTZ_ORE
-                || m == Material.NETHER_GOLD_ORE || m == Material.ANCIENT_DEBRIS;
+        return oreFamily(m) != null
+                || m == Material.NETHER_QUARTZ_ORE
+                || m == Material.NETHER_GOLD_ORE
+                || m == Material.ANCIENT_DEBRIS;
     }
 
     private Tag<Material> oreFamily(Material m) {
@@ -171,44 +323,5 @@ public class LogVeinPlugin extends JavaPlugin implements Listener {
         if (a == b) return true;
         Tag<Material> family = oreFamily(a);
         return family != null && family.isTagged(b);
-    }
-
-    private Set<Block> findVein(Block start) {
-        Set<Block> result = new LinkedHashSet<>();
-        Set<Block> seen = new LinkedHashSet<>();
-        Deque<Block> queue = new ArrayDeque<>();
-        Material type = start.getType();
-        queue.add(start);
-        seen.add(start);
-        while (!queue.isEmpty() && result.size() < MAX_BLOCKS) {
-            Block current = queue.poll();
-            result.add(current);
-            for (int dx = -1; dx <= 1; dx++) {
-                for (int dy = -1; dy <= 1; dy++) {
-                    for (int dz = -1; dz <= 1; dz++) {
-                        if (dx == 0 && dy == 0 && dz == 0) continue;
-                        Block next = current.getRelative(dx, dy, dz);
-                        if (sameKind(type, next.getType()) && seen.add(next)) {
-                            queue.add(next);
-                        }
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
-    /** Applies one point of durability (respecting Unbreaking). Returns false if the tool must stop here. */
-    private boolean damageTool(Player player, ItemStack tool) {
-        ItemMeta meta = tool.getItemMeta();
-        if (!(meta instanceof Damageable damageable)) return true;
-        int unbreaking = tool.getEnchantmentLevel(Enchantment.UNBREAKING);
-        if (unbreaking > 0 && Math.random() >= 1.0 / (unbreaking + 1)) return true;
-        int damage = damageable.getDamage() + 1;
-        if (damage >= tool.getType().getMaxDurability()) return false; // keep the tool alive
-        damageable.setDamage(damage);
-        tool.setItemMeta(damageable);
-        player.getInventory().setItemInMainHand(tool);
-        return true;
     }
 }
