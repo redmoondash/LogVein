@@ -2,6 +2,7 @@ package com.example.logvein;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Chunk;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -50,6 +51,7 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
     // ===== AFK bot =====
     private static final String CONFIG_UUID = "afk-bot";
     private static final String CONFIG_ENABLED = "afk-bot-enabled";
+    private static final String CONFIG_HOME = "afk-bot-home";
     private static final String BOT_NAME = "afk";
     private static final String BOT_TAG = "logvein_afk";
     private static final String AFK_MESSAGE = "<afk> by habiba";
@@ -81,10 +83,10 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
         // إذا الأدمن حذفه بالأمر، ما نرجعه تلقائياً
         if (!getConfig().getBoolean(CONFIG_ENABLED, true)) return;
 
-        World world = getServer().getWorlds().get(0);
-        Location spawn = world.getSpawnLocation();
-        world.addPluginChunkTicket(spawn.getBlockX() >> 4, spawn.getBlockZ() >> 4, this);
-        world.getChunkAt(spawn);
+        Location home = loadHome();
+        World world = home.getWorld();
+        world.addPluginChunkTicket(home.getBlockX() >> 4, home.getBlockZ() >> 4, this);
+        world.getChunkAt(home);
 
         Entity existing = findBot();
         if (existing instanceof Mannequin m) {
@@ -92,7 +94,40 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
             applyBotSettings(m);
             return;
         }
-        spawnBot(spawn);
+        spawnBot(home);
+    }
+
+    // مكان البوت المحفوظ (يتغير مع أمر come)
+    private Location loadHome() {
+        String name = getConfig().getString(CONFIG_HOME + ".world");
+        World w = name == null ? null : getServer().getWorld(name);
+        if (w == null) {
+            return getServer().getWorlds().get(0).getSpawnLocation();
+        }
+        return new Location(
+                w,
+                getConfig().getDouble(CONFIG_HOME + ".x"),
+                getConfig().getDouble(CONFIG_HOME + ".y"),
+                getConfig().getDouble(CONFIG_HOME + ".z")
+        );
+    }
+
+    private void saveHome(Location loc) {
+        getConfig().set(CONFIG_HOME + ".world", loc.getWorld().getName());
+        getConfig().set(CONFIG_HOME + ".x", loc.getX());
+        getConfig().set(CONFIG_HOME + ".y", loc.getY());
+        getConfig().set(CONFIG_HOME + ".z", loc.getZ());
+        saveConfig();
+    }
+
+    // ينقل مكان البوت ويغيّر الـ chunk المحمّل معه
+    private void setHome(Location newLoc) {
+        Location old = loadHome();
+        old.getWorld().removePluginChunkTicket(old.getBlockX() >> 4, old.getBlockZ() >> 4, this);
+
+        saveHome(newLoc);
+        newLoc.getWorld().addPluginChunkTicket(newLoc.getBlockX() >> 4, newLoc.getBlockZ() >> 4, this);
+        newLoc.getWorld().getChunkAt(newLoc);
     }
 
     private Entity findBot() {
@@ -106,10 +141,9 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
             }
         }
 
-        // احتياط: نفتش بالـ spawn chunk عن البوت بالـ tag
-        World world = getServer().getWorlds().get(0);
-        Location spawn = world.getSpawnLocation();
-        for (Entity e : spawn.getChunk().getEntities()) {
+        // احتياط: نفتش بالـ chunk حق البوت عن الـ tag
+        Chunk chunk = loadHome().getChunk();
+        for (Entity e : chunk.getEntities()) {
             if (e instanceof Mannequin && e.getScoreboardTags().contains(BOT_TAG) && e.isValid()) {
                 getConfig().set(CONFIG_UUID, e.getUniqueId().toString());
                 saveConfig();
@@ -123,7 +157,7 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
         Mannequin bot = loc.getWorld().spawn(loc, Mannequin.class, this::applyBotSettings);
 
         getConfig().set(CONFIG_UUID, bot.getUniqueId().toString());
-        saveConfig();
+        saveHome(loc);
 
         getServer().broadcast(Component.text(BOT_NAME + " joined the game", NamedTextColor.YELLOW));
     }
@@ -148,13 +182,13 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
     }
 
     // =====================================================
-    // Commands: /afkbot spawn | remove | status
+    // Commands: /afkbot spawn | come | remove | status
     // =====================================================
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (args.length == 0) {
-            sender.sendMessage("الاستعمال: /afkbot <spawn|remove|status>");
+            sender.sendMessage("الاستعمال: /afkbot <spawn|come|remove|status>");
             return true;
         }
 
@@ -168,6 +202,26 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
                 saveConfig();
                 ensureBot();
                 sender.sendMessage("البوت موجود الحين.");
+            }
+            case "come" -> {
+                if (!(sender instanceof Player player)) {
+                    sender.sendMessage("هذا الأمر للاعب بس.");
+                    return true;
+                }
+                if (!sender.hasPermission("logvein.afkbot.come")) {
+                    sender.sendMessage("ما عندك صلاحية.");
+                    return true;
+                }
+                ensureBot();
+                Entity bot = findBot();
+                if (bot == null) {
+                    sender.sendMessage("ما قدرت ألقى البوت. جرب /afkbot spawn.");
+                    return true;
+                }
+                Location target = player.getLocation();
+                setHome(target);
+                bot.teleport(target);
+                sender.sendMessage("البوت جاي لك.");
             }
             case "remove" -> {
                 if (!sender.hasPermission("logvein.afkbot.remove")) {
@@ -188,14 +242,14 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
                 boolean alive = findBot() != null;
                 sender.sendMessage("مفعّل: " + enabled + " | موجود: " + alive);
             }
-            default -> sender.sendMessage("أمر غير معروف. الاستعمال: /afkbot <spawn|remove|status>");
+            default -> sender.sendMessage("أمر غير معروف. الاستعمال: /afkbot <spawn|come|remove|status>");
         }
         return true;
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
-        if (args.length == 1) return List.of("spawn", "remove", "status");
+        if (args.length == 1) return List.of("spawn", "come", "remove", "status");
         return List.of();
     }
 
