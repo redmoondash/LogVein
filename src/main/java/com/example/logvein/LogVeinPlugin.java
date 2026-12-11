@@ -1,5 +1,12 @@
-package com.example.logvein;
+package com.yuna;
 
+import com.comphenix.protocol.PacketType;
+import com.comphenix.protocol.ProtocolLibrary;
+import com.comphenix.protocol.events.PacketContainer;
+import com.comphenix.protocol.wrappers.EnumWrappers;
+import com.comphenix.protocol.wrappers.EnumWrappers.PlayerInfoAction;
+import com.comphenix.protocol.wrappers.PlayerInfoData;
+import com.comphenix.protocol.wrappers.WrappedGameProfile;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Chunk;
@@ -24,19 +31,22 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffectType;
 
+import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
-public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+public class AFKBot extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
     // ===== Vein mining =====
     private static final int MAX_BLOCKS = 64;
@@ -53,12 +63,12 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
     private static final String CONFIG_ENABLED = "afk-bot-enabled";
     private static final String CONFIG_HOME = "afk-bot-home";
     private static final String BOT_NAME = "afk";
-    private static final String BOT_TAG = "logvein_afk";
+    private static final String BOT_TAG = "afkbot_npc";
     private static final String AFK_MESSAGE = "<afk> by habiba";
     private static final long ONE_MINUTE_TICKS = 1200L;
 
     // =====================================================
-    // Enable / bot management
+    // Enable
     // =====================================================
 
     @Override
@@ -79,6 +89,26 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
         }
     }
 
+    // =====================================================
+    // Join: نضيف البوت لقائمة Tab لأي لاعب يدخل
+    // =====================================================
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        // نستنى شوي عشان الـ client يكون جاهز يستقبل الحزم
+        getServer().getScheduler().runTaskLater(this, () -> {
+            UUID id = botUuid();
+            if (id != null && player.isOnline()) {
+                tabAdd(player, id);
+            }
+        }, 20L);
+    }
+
+    // =====================================================
+    // Bot management
+    // =====================================================
+
     private void ensureBot() {
         // إذا الأدمن حذفه بالأمر، ما نرجعه تلقائياً
         if (!getConfig().getBoolean(CONFIG_ENABLED, true)) return;
@@ -90,14 +120,13 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
 
         Entity existing = findBot();
         if (existing instanceof Mannequin m) {
-            // نعيد تطبيق الإعدادات على البوت الموجود (يشيل الشفافية القديمة مثلاً)
+            // نعيد تطبيق الإعدادات على البوت الموجود
             applyBotSettings(m);
             return;
         }
         spawnBot(home);
     }
 
-    // مكان البوت المحفوظ (يتغير مع أمر come)
     private Location loadHome() {
         String name = getConfig().getString(CONFIG_HOME + ".world");
         World w = name == null ? null : getServer().getWorld(name);
@@ -120,7 +149,6 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
         saveConfig();
     }
 
-    // ينقل مكان البوت ويغيّر الـ chunk المحمّل معه
     private void setHome(Location newLoc) {
         Location old = loadHome();
         old.getWorld().removePluginChunkTicket(old.getBlockX() >> 4, old.getBlockZ() >> 4, this);
@@ -130,15 +158,22 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
         newLoc.getWorld().getChunkAt(newLoc);
     }
 
+    private UUID botUuid() {
+        String id = getConfig().getString(CONFIG_UUID);
+        if (id == null) return null;
+        try {
+            return UUID.fromString(id);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     private Entity findBot() {
         // أولاً: نجرب بالـ UUID المحفوظ
-        String id = getConfig().getString(CONFIG_UUID);
+        UUID id = botUuid();
         if (id != null) {
-            try {
-                Entity e = getServer().getEntity(UUID.fromString(id));
-                if (e != null && e.isValid()) return e;
-            } catch (IllegalArgumentException ignored) {
-            }
+            Entity e = getServer().getEntity(id);
+            if (e != null && e.isValid()) return e;
         }
 
         // احتياط: نفتش بالـ chunk حق البوت عن الـ tag
@@ -159,6 +194,7 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
         getConfig().set(CONFIG_UUID, bot.getUniqueId().toString());
         saveHome(loc);
 
+        tabAddAll(bot.getUniqueId());
         getServer().broadcast(Component.text(BOT_NAME + " joined the game", NamedTextColor.YELLOW));
     }
 
@@ -182,6 +218,52 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
     }
 
     // =====================================================
+    // Tab list (يظهر البوت في قائمة اللاعبين)
+    // =====================================================
+
+    private void tabAdd(Player viewer, UUID uuid) {
+        try {
+            WrappedGameProfile profile = new WrappedGameProfile(uuid, BOT_NAME);
+            PlayerInfoData data = new PlayerInfoData(profile, 0, EnumWrappers.NativeGameMode.SURVIVAL, null);
+
+            PacketContainer packet = new PacketContainer(PacketType.Play.Server.PLAYER_INFO);
+            packet.getPlayerInfoActions().write(0, EnumSet.of(
+                    PlayerInfoAction.ADD_PLAYER,
+                    PlayerInfoAction.UPDATE_LISTED,
+                    PlayerInfoAction.UPDATE_LATENCY
+            ));
+            packet.getPlayerInfoDataLists().write(0, List.of(data));
+
+            ProtocolLibrary.getProtocolManager().sendServerPacket(viewer, packet);
+        } catch (InvocationTargetException e) {
+            getLogger().warning("ما قدرت أرسل حزمة إضافة Tab: " + e.getMessage());
+        }
+    }
+
+    private void tabRemove(Player viewer, UUID uuid) {
+        try {
+            PacketContainer packet = new PacketContainer(PacketType.Play.Server.PLAYER_INFO_REMOVE);
+            packet.getUUIDLists().write(0, List.of(uuid));
+
+            ProtocolLibrary.getProtocolManager().sendServerPacket(viewer, packet);
+        } catch (InvocationTargetException e) {
+            getLogger().warning("ما قدرت أرسل حزمة إزالة Tab: " + e.getMessage());
+        }
+    }
+
+    private void tabAddAll(UUID uuid) {
+        for (Player p : getServer().getOnlinePlayers()) {
+            tabAdd(p, uuid);
+        }
+    }
+
+    private void tabRemoveAll(UUID uuid) {
+        for (Player p : getServer().getOnlinePlayers()) {
+            tabRemove(p, uuid);
+        }
+    }
+
+    // =====================================================
     // Commands: /afkbot spawn | come | remove | status
     // =====================================================
 
@@ -194,7 +276,7 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
 
         switch (args[0].toLowerCase()) {
             case "spawn" -> {
-                if (!sender.hasPermission("logvein.afkbot.spawn")) {
+                if (!sender.hasPermission("afkbot.spawn")) {
                     sender.sendMessage("ما عندك صلاحية.");
                     return true;
                 }
@@ -208,7 +290,7 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
                     sender.sendMessage("هذا الأمر للاعب بس.");
                     return true;
                 }
-                if (!sender.hasPermission("logvein.afkbot.come")) {
+                if (!sender.hasPermission("afkbot.come")) {
                     sender.sendMessage("ما عندك صلاحية.");
                     return true;
                 }
@@ -224,12 +306,14 @@ public class LogVeinPlugin extends JavaPlugin implements Listener, CommandExecut
                 sender.sendMessage("البوت جاي لك.");
             }
             case "remove" -> {
-                if (!sender.hasPermission("logvein.afkbot.remove")) {
+                if (!sender.hasPermission("afkbot.remove")) {
                     sender.sendMessage("هذا الأمر للأدمن بس.");
                     return true;
                 }
                 getConfig().set(CONFIG_ENABLED, false);
+                UUID id = botUuid();
                 Entity bot = findBot();
+                if (id != null) tabRemoveAll(id);
                 if (bot != null) bot.remove();
                 getConfig().set(CONFIG_UUID, null);
                 saveConfig();
