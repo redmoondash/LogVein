@@ -1,17 +1,22 @@
-name: LogVein
-version: 1.1
-main: com.example.logvein.LogVeinPlugin
+name: AFKBot
+version: 1.2
+main: com.yuna.AFKBot
 api-version: '1.21'
+depend: [ProtocolLib]
 
 commands:
   afkbot:
     description: تحكم في بوت الـ AFK
-    usage: /afkbot <spawn|remove|status>
+    usage: /afkbot <spawn|come|remove|status>
 
 permissions:
-  logvein.afkbot.spawn:
+  afkbot.spawn:
     description: يقدر يستدعي البوت
     default: true
-  logvein.afkbot.remove:
+  afkbot.come:
+    description: يقدر يجيب البوت لمكانه
+    default: true
+  afkbot.remove:
     description: يقدر يحذف البوت
     default: op
+    
